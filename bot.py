@@ -3724,64 +3724,159 @@ async def on_message(message):
         return
     # -------------------------------------------------------------
 
-	# --- 📜 КОМАНДА: !audit [all/кількість] (СКАЧАТИ ЖУРНАЛ АУДИТУ) ---
-    if message.content.startswith("!audit"):
-        if not is_admin: return await message.channel.send("🚫 **Access Denied**")
-        
+    # --- AUDIT LOG ---
+    if message.content.split()[:1] == ["!audit"]:
+        if not is_admin:
+            return await message.channel.send("🚫 **Access Denied**")
+
         parts = message.content.split()
-        
-        fetch_limit = 50
-        is_all = False
-        
-        if len(parts) > 1:
-            if parts[1].lower() == "all":
-                fetch_limit = None
-                is_all = True
-            elif parts[1].isdigit():
-                fetch_limit = int(parts[1])
+        is_all = len(parts) > 1 and parts[1].lower() == "all"
+        fetch_limit = None if is_all else 50
+        if len(parts) > 2 or (len(parts) > 1 and not is_all and not re.fullmatch(r"[0-9]{1,9}", parts[1])):
+            return await message.channel.send("Використання: !audit [all/кількість]")
+        if len(parts) > 1 and not is_all:
+            fetch_limit = int(parts[1])
+            if fetch_limit == 0:
+                return await message.channel.send("Вкажіть кількість більшу за нуль.")
 
         main_channel = client.get_channel(CHANNEL_ID)
         if not main_channel:
             return await message.channel.send("❌ **Error:** Cannot find the main server. Check CHANNEL_ID.")
-        
         guild = main_channel.guild
-        
-        if is_all:
-            await message.channel.send(f"⏳ **Gathering ALL available logs (up to 90 days) from '{guild.name}'... This may take a minute.**")
-        else:
-            await message.channel.send(f"⏳ **Gathering the last {fetch_limit} audit logs from '{guild.name}'...**")
-        
+        status = await message.channel.send("⏳ Завантаження журналу аудиту…")
+
         try:
-            audit_text = f"=== Audit Log: {guild.name} ===\n"
-            audit_text += f"Limit: {'All available (up to 90 days)' if is_all else fetch_limit}\n" + "="*50 + "\n\n"
-            
-            count = 0
-            async for entry in guild.audit_logs(limit=fetch_limit):
-                time_str = entry.created_at.strftime("%Y-%m-%d %H:%M:%S UTC")
-                user = entry.user
-                action = entry.action.name
-                target = entry.target
-                reason = entry.reason or "Not specified"
-                
-                audit_text += f"[{time_str}] {user} -> ACTION: {action}\n"
-                audit_text += f"   Target: {target}\n"
-                audit_text += f"   Reason: {reason}\n"
-                audit_text += "-"*50 + "\n"
-                count += 1
-                
-            audit_text += f"\nTotal logs gathered: {count}"
-                
-            file_bin = io.BytesIO(audit_text.encode('utf-8'))
-            
-            await message.channel.send(
-                content=f"✅ **Done! Found {count} logs.** Here is your report:", 
-                file=discord.File(file_bin, filename=f"audit_log_{'all' if is_all else fetch_limit}.txt")
-            )
-            
+            records = []
+            before = None
+            names = {}
+            while fetch_limit is None or len(records) < fetch_limit:
+                page_limit = 100 if fetch_limit is None else min(100, fetch_limit - len(records))
+                # Use raw API pages: discord.py's AuditLogEntry conversion can fail on null fields.
+                data = await client.http.get_audit_logs(guild.id, limit=page_limit, before=before)
+                entries = data.get("audit_log_entries") or []
+                if not entries:
+                    break
+                for collection in ("users", "threads", "webhooks", "integrations", "application_commands", "auto_moderation_rules", "guild_scheduled_events"):
+                    for obj in data.get(collection) or []:
+                        if obj.get("id") is not None:
+                            name = obj.get("global_name") or obj.get("username") or obj.get("name")
+                            if name:
+                                names[str(obj["id"])] = str(name)
+                ids = []
+                for entry in entries:
+                    raw_id = entry.get("id")
+                    entry_id = int(raw_id) if str(raw_id).isascii() and str(raw_id).isdigit() else None
+                    if entry_id is not None:
+                        ids.append(entry_id)
+                    records.append((entry_id, entry.get("user_id"), entry.get("target_id"),
+                                    entry.get("action_type"), entry.get("reason")))
+                if len(entries) < page_limit:
+                    break
+                if not ids or (before is not None and min(ids) >= before):
+                    raise RuntimeError("Audit log pagination did not advance")
+                before = min(ids)
+
+            def entity_name(raw_id):
+                if raw_id is None:
+                    return "Не вказано"
+                key = str(raw_id)
+                name = names.get(key)
+                if not name and key.isascii() and key.isdigit():
+                    obj = guild.get_member(int(key)) or guild.get_channel(int(key)) or guild.get_role(int(key))
+                    name = getattr(obj, "name", None)
+                return f"{name} ({key})" if name else key
+
+            def action_name(raw_action):
+                try:
+                    return discord.AuditLogAction(raw_action).name.replace("_", " ")
+                except (ValueError, TypeError):
+                    return f"Невідома дія ({raw_action})"
+
+            def safe(value, limit):
+                value = discord.utils.escape_markdown(discord.utils.escape_mentions(str(value)))
+                return value if len(value) <= limit else value[:limit - 1] + "…"
+
+            class AuditView(discord.ui.View):
+                def __init__(self):
+                    super().__init__(timeout=1800)
+                    self.page = 0
+                    self.pages = max(1, (len(records) + 4) // 5)
+                    self.refresh_buttons()
+
+                def refresh_buttons(self):
+                    self.first.disabled = self.previous.disabled = self.page == 0
+                    self.next.disabled = self.last.disabled = self.page == self.pages - 1
+                    self.download.disabled = not records
+
+                def render(self):
+                    embed = discord.Embed(title="📋 Журнал аудиту", color=0x5865F2,
+                                          description=f"**{safe(guild.name, 200)}**\nЗаписів: **{len(records)}** · Найновіші спочатку")
+                    for index, (entry_id, actor, target, action, reason) in enumerate(records[self.page * 5:self.page * 5 + 5], self.page * 5 + 1):
+                        stamp = f"<t:{int(discord.utils.snowflake_time(entry_id).timestamp())}:f>" if entry_id else "Час невідомий"
+                        embed.add_field(name=f"#{index} · {safe(action_name(action), 180)}", value=(
+                            f"{stamp}\n**Виконавець:** {safe(entity_name(actor), 180)}\n"
+                            f"**Об’єкт:** {safe(entity_name(target), 180)}\n"
+                            f"**Причина:** {safe(reason or 'Не вказано', 500)}"), inline=False)
+                    if not records:
+                        embed.description += "\n\nЗаписів не знайдено."
+                    embed.set_footer(text=f"Сторінка {self.page + 1}/{self.pages} · Discord зберігає логи до 45 днів")
+                    return embed
+
+                async def interaction_check(self, interaction):
+                    if interaction.user.id != message.author.id:
+                        await interaction.response.send_message("Запустіть власну команду !audit.", ephemeral=True)
+                        return False
+                    return True
+
+                async def move(self, interaction, page):
+                    self.page = max(0, min(page, self.pages - 1))
+                    self.refresh_buttons()
+                    await interaction.response.edit_message(embed=self.render(), view=self)
+
+                @discord.ui.button(emoji="⏮️", style=discord.ButtonStyle.secondary)
+                async def first(self, interaction, button):
+                    await self.move(interaction, 0)
+
+                @discord.ui.button(emoji="◀️", style=discord.ButtonStyle.primary)
+                async def previous(self, interaction, button):
+                    await self.move(interaction, self.page - 1)
+
+                @discord.ui.button(emoji="▶️", style=discord.ButtonStyle.primary)
+                async def next(self, interaction, button):
+                    await self.move(interaction, self.page + 1)
+
+                @discord.ui.button(emoji="⏭️", style=discord.ButtonStyle.secondary)
+                async def last(self, interaction, button):
+                    await self.move(interaction, self.pages - 1)
+
+                @discord.ui.button(label="TXT", emoji="📥", style=discord.ButtonStyle.secondary)
+                async def download(self, interaction, button):
+                    await interaction.response.defer(ephemeral=True, thinking=True)
+                    lines = [f"=== Audit Log: {guild.name} ===", f"Total: {len(records)}", ""]
+                    for entry_id, actor, target, action, reason in records:
+                        stamp = discord.utils.snowflake_time(entry_id).strftime("%Y-%m-%d %H:%M:%S UTC") if entry_id else "Unknown time"
+                        lines.extend([f"[{stamp}] {entity_name(actor)} -> ACTION: {action_name(action)}",
+                                      f"Target: {entity_name(target)}", f"Reason: {reason or 'Not specified'}", "-" * 50])
+                    payload = "\n".join(lines).encode("utf-8")
+                    if len(payload) > guild.filesize_limit:
+                        return await interaction.followup.send("TXT перевищує ліміт Discord. Журнал доступний на сторінках.", ephemeral=True)
+                    await interaction.followup.send(file=discord.File(io.BytesIO(payload), filename="audit_log.txt"), ephemeral=True)
+
+                async def on_timeout(self):
+                    for item in self.children:
+                        item.disabled = True
+                    try:
+                        await status.edit(view=self)
+                    except discord.HTTPException:
+                        pass
+
+            view = AuditView()
+            await status.edit(content=None, embed=view.render(), view=view)
         except discord.Forbidden:
-            await message.channel.send("❌ **Error:** I don't have the 'View Audit Log' (Перегляд журналу аудиту) permission.")
-        except Exception as e:
-            await message.channel.send(f"❌ **Error:** {e}")
+            await status.edit(content="❌ Боту потрібен дозвіл View Audit Log.")
+        except Exception:
+            logging.exception("Failed to fetch audit log for guild %s", guild.id)
+            await status.edit(content="❌ Не вдалося завантажити журнал. Деталі помилки записані в логах Railway.")
         return
     # -------------------------------------------------------------
 
