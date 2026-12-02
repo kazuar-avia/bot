@@ -3749,6 +3749,19 @@ async def on_message(message):
             records = []
             before = None
             names = {}
+            historical_names = {}
+
+            def audit_target_name(changes):
+                for change in changes or []:
+                    if change.get("key") in ("name", "username"):
+                        old = change.get("old_value")
+                        new = change.get("new_value")
+                        if old and new and old != new:
+                            return f"{old} → {new}"
+                        if new or old:
+                            return str(new or old)
+                return None
+
             while fetch_limit is None or len(records) < fetch_limit:
                 page_limit = 100 if fetch_limit is None else min(100, fetch_limit - len(records))
                 # Use raw API pages: discord.py's AuditLogEntry conversion can fail on null fields.
@@ -3768,8 +3781,16 @@ async def on_message(message):
                     entry_id = int(raw_id) if str(raw_id).isascii() and str(raw_id).isdigit() else None
                     if entry_id is not None:
                         ids.append(entry_id)
-                    records.append((entry_id, entry.get("user_id"), entry.get("target_id"),
-                                    entry.get("action_type"), entry.get("reason")))
+                    target_id = entry.get("target_id")
+                    changes = entry.get("changes") or []
+                    if target_id is not None:
+                        for change in changes:
+                            if change.get("key") in ("name", "username"):
+                                name = change.get("new_value") or change.get("old_value")
+                                if name:
+                                    historical_names.setdefault(str(target_id), str(name))
+                    records.append((entry_id, entry.get("user_id"), target_id,
+                                    entry.get("action_type"), entry.get("reason"), changes))
                 if len(entries) < page_limit:
                     break
                 if not ids or (before is not None and min(ids) >= before):
@@ -3782,9 +3803,22 @@ async def on_message(message):
                 key = str(raw_id)
                 name = names.get(key)
                 if not name and key.isascii() and key.isdigit():
-                    obj = guild.get_member(int(key)) or guild.get_channel(int(key)) or guild.get_role(int(key))
-                    name = getattr(obj, "name", None)
-                return f"{name} ({key})" if name else key
+                    object_id = int(key)
+                    for owner, methods in ((guild, ("get_member", "get_channel", "get_thread", "get_role", "get_emoji", "get_sticker", "get_scheduled_event")),
+                                           (client, ("get_user", "get_emoji", "get_sticker"))):
+                        for method in methods:
+                            lookup = getattr(owner, method, None)
+                            obj = lookup(object_id) if lookup else None
+                            name = getattr(obj, "name", None)
+                            if name:
+                                break
+                        if name:
+                            break
+                return name or historical_names.get(key) or f"Невідомий об’єкт (ID: {key})"
+
+            def target_name(raw_id, changes):
+                historical = audit_target_name(changes)
+                return historical or entity_name(raw_id)
 
             def action_name(raw_action):
                 try:
@@ -3811,11 +3845,11 @@ async def on_message(message):
                 def render(self):
                     embed = discord.Embed(title="📋 Журнал аудиту", color=0x5865F2,
                                           description=f"**{safe(guild.name, 200)}**\nЗаписів: **{len(records)}** · Найновіші спочатку")
-                    for index, (entry_id, actor, target, action, reason) in enumerate(records[self.page * 5:self.page * 5 + 5], self.page * 5 + 1):
+                    for index, (entry_id, actor, target, action, reason, changes) in enumerate(records[self.page * 5:self.page * 5 + 5], self.page * 5 + 1):
                         stamp = f"<t:{int(discord.utils.snowflake_time(entry_id).timestamp())}:f>" if entry_id else "Час невідомий"
                         embed.add_field(name=f"#{index} · {safe(action_name(action), 180)}", value=(
                             f"{stamp}\n**Виконавець:** {safe(entity_name(actor), 180)}\n"
-                            f"**Об’єкт:** {safe(entity_name(target), 180)}\n"
+                            f"**Об’єкт:** {safe(target_name(target, changes), 180)}\n"
                             f"**Причина:** {safe(reason or 'Не вказано', 500)}"), inline=False)
                     if not records:
                         embed.description += "\n\nЗаписів не знайдено."
@@ -3853,10 +3887,10 @@ async def on_message(message):
                 async def download(self, interaction, button):
                     await interaction.response.defer(ephemeral=True, thinking=True)
                     lines = [f"=== Audit Log: {guild.name} ===", f"Total: {len(records)}", ""]
-                    for entry_id, actor, target, action, reason in records:
+                    for entry_id, actor, target, action, reason, changes in records:
                         stamp = discord.utils.snowflake_time(entry_id).strftime("%Y-%m-%d %H:%M:%S UTC") if entry_id else "Unknown time"
                         lines.extend([f"[{stamp}] {entity_name(actor)} -> ACTION: {action_name(action)}",
-                                      f"Target: {entity_name(target)}", f"Reason: {reason or 'Not specified'}", "-" * 50])
+                                      f"Target: {target_name(target, changes)}", f"Reason: {reason or 'Not specified'}", "-" * 50])
                     payload = "\n".join(lines).encode("utf-8")
                     if len(payload) > guild.filesize_limit:
                         return await interaction.followup.send("TXT перевищує ліміт Discord. Журнал доступний на сторінках.", ephemeral=True)
