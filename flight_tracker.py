@@ -71,6 +71,7 @@ def rows_from_vatsim(data, airlines, banned):
                          session=str(p['logon_time']), callsign=cs, dep=dep, arr=arr,
                          pos=position(p.get('latitude'), p.get('longitude')),
                          alt=number(p.get('altitude')), heading=number(p.get('heading')),
+                         qnh_mb=number(p.get('qnh_mb')),
                          speed=number(p.get('groundspeed')), observed=timestamp(p.get('last_updated'))))
     return rows
 
@@ -112,11 +113,18 @@ class TrackStore:
             CREATE TABLE IF NOT EXISTS points (
                 id INTEGER PRIMARY KEY, flight_id INTEGER NOT NULL REFERENCES flights(id) ON DELETE CASCADE,
                 t REAL NOT NULL, lat REAL NOT NULL, lon REAL NOT NULL,
-                alt REAL, heading REAL, break_before INTEGER NOT NULL DEFAULT 0
+                alt REAL, heading REAL, break_before INTEGER NOT NULL DEFAULT 0,
+                qnh_mb REAL
             );
             CREATE INDEX IF NOT EXISTS points_lookup ON points(flight_id,id);
             CREATE TABLE IF NOT EXISTS snapshots (source TEXT PRIMARY KEY, stamp REAL NOT NULL);
         ''')
+
+        # Existing databases retain all points; legacy points have unknown QNH.
+        with self.db:
+            self.db.execute('BEGIN IMMEDIATE')
+            if 'qnh_mb' not in {c['name'] for c in self.db.execute('PRAGMA table_info(points)')}:
+                self.db.execute('ALTER TABLE points ADD COLUMN qnh_mb REAL')
 
     def close(self):
         self.db.close()
@@ -164,12 +172,13 @@ class TrackStore:
                 if row['pos'] is None:
                     continue
                 lat,lon = row['pos']
+                qnh = row.get('qnh_mb') if source == 'vatsim' else None
                 if reuse and row['observed'] is not None and f['last_observed'] is not None and row['observed'] <= f['last_observed'] and f['session']==row['session'] and not gap_break:
                     continue
-                if last and not gap_break and (last['lat'],last['lon'],last['alt'],last['heading']) == (lat,lon,row['alt'],row['heading']):
+                if last and not gap_break and (last['lat'],last['lon'],last['alt'],last['heading'],last['qnh_mb']) == (lat,lon,row['alt'],row['heading'],qnh):
                     continue
-                self.db.execute('INSERT INTO points(flight_id,t,lat,lon,alt,heading,break_before) VALUES(?,?,?,?,?,?,?)',
-                                (fid,now,lat,lon,row['alt'],row['heading'],int(gap_break and last is not None)))
+                self.db.execute('INSERT INTO points(flight_id,t,lat,lon,alt,heading,break_before,qnh_mb) VALUES(?,?,?,?,?,?,?,?)',
+                                (fid,now,lat,lon,row['alt'],row['heading'],int(gap_break and last is not None),qnh))
             for f in self.db.execute('SELECT id FROM flights WHERE source=? AND missing_since IS NULL',(source,)).fetchall():
                 if f['id'] not in seen:
                     self.db.execute('UPDATE flights SET missing_since=? WHERE id=?',(now,f['id']))
@@ -186,8 +195,11 @@ class TrackStore:
         f = self.db.execute(query+' ORDER BY id DESC LIMIT 1', args).fetchone()
         if not f:
             return None
+        fields = 't,lat,lon,alt,heading,break_before'
+        if source == 'vatsim':
+            fields += ',qnh_mb'
         return dict(id=f['id'], source=source, callsign=f['callsign'], missing_since=f['missing_since'],
-                    points=[dict(p) for p in self.db.execute('SELECT t,lat,lon,alt,heading,break_before FROM points WHERE flight_id=? ORDER BY id',(f['id'],))])
+                    points=[dict(p) for p in self.db.execute(f'SELECT {fields} FROM points WHERE flight_id=? ORDER BY id',(f['id'],))])
 
     def summary(self):
         return [dict(r) for r in self.db.execute('''SELECT f.source,f.callsign,f.dep,f.arr,f.missing_since,COUNT(p.id) AS points,
