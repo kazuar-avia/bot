@@ -1348,16 +1348,7 @@ async def ensure_protected_channel_warning(state=None):
         return None
 
 # --- ISO-week tag used by the independent GitHub FLIGHTS archive ---
-def get_iso_week(dt_str=None):
-    if dt_str:
-        try:
-            dt = datetime.fromisoformat(dt_str.replace("Z", "+00:00"))
-        except:
-            dt = datetime.now(timezone.utc)
-    else:
-        dt = datetime.now(timezone.utc)
-    y, w, _ = dt.isocalendar()
-    return f"{y}-W{w:02d}"
+from flight_weeks import get_iso_week, sync_week_start
 
 # --- 🎭 СТАНДАРТНІ СТАТУСИ ---
 DEFAULT_STATUSES = [
@@ -3042,17 +3033,10 @@ async def on_message(message):
         parts = message.content.split()
         now = datetime.now(timezone.utc)
         
-        if len(parts) > 1 and parts[1].isdigit():
-            target_week = int(parts[1])
-            try:
-                # Шукаємо понеділок для вказаного тижня у поточному році
-                monday_start = datetime.fromisocalendar(now.year, target_week, 1).replace(tzinfo=timezone.utc)
-                monday_start = monday_start.replace(hour=0, minute=0, second=0, microsecond=0)
-            except ValueError:
-                return await message.channel.send("❌ **Помилка:** Неіснуючий номер тижня.")
-        else:
-            # Якщо номер не вказано — беремо поточний тиждень
-            monday_start = (now - timedelta(days=now.weekday())).replace(hour=0, minute=0, second=0, microsecond=0)
+        try:
+            monday_start = sync_week_start(parts[1] if len(parts) > 1 else None, now=now)
+        except ValueError:
+            return await message.channel.send("❌ **Помилка:** Неіснуючий тиждень. Формат: !syncghweek 53 або !syncghweek 2026-W53.")
 
         start_iso = monday_start.strftime("%Y-%m-%dT%H:%M:%S.000Z")
         current_week_tag = get_iso_week(start_iso) # Запускаємо через твою функцію для ідеального збігу формату
@@ -5699,6 +5683,7 @@ async def run_top_bonus_pipeline(session, ctx=None, charter_results=None):
             "FLIGHTS/manifest.json",
         ]
         optional_files = [
+            "js/flight-weeks.js",  # optional only while the site still runs its old scripts
             "COMPANY/top-pool-current.json",
             "COMPANY/top-awards-log.json",
             "FLIGHTS/archive.json",
